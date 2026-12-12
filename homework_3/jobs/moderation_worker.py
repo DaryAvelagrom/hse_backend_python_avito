@@ -1,0 +1,206 @@
+import asyncio
+import base64
+import json
+import logging
+import random
+from datetime import datetime, timezone
+from uuid import UUID
+
+import asyncpg
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
+from aiokafka.errors import KafkaError
+from pydantic import ValidationError
+
+from jobs.kafka import running_client
+from repository import ItemRepository
+from schemas import ModerationEvent
+from service import ModerationService
+from settings import DATABASE_URL, KAFKA_BOOTSTRAP_SERVERS, MODERATION_DLQ_TOPIC, MODERATION_TOPIC
+
+logger = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 3
+BACKOFF_BASE = 0.5
+BACKOFF_CAP = 10.0
+BACKOFF_JITTER = 0.5
+
+
+class TemporaryModerationError(Exception):
+    pass
+
+
+class PermanentModerationError(Exception):
+    pass
+
+
+def backoff_delay(attempt: int) -> float:
+    return min(BACKOFF_BASE * 2 ** attempt, BACKOFF_CAP) + random.uniform(0, BACKOFF_JITTER)
+
+
+async def claim_event(connection, event_id) -> bool:
+    claimed = await connection.fetchval(
+        """
+        INSERT INTO processed_events (event_id) VALUES ($1)
+        ON CONFLICT DO NOTHING RETURNING event_id
+        """,
+        event_id,
+    )
+    if claimed is None:
+        logger.info("Skipping duplicate event %s", event_id)
+    return claimed is not None
+
+
+async def handle_event(pool, event: ModerationEvent) -> None:
+    try:
+        async with pool.acquire(timeout=5) as connection, connection.transaction():
+            if not await claim_event(connection, event.event_id):
+                return
+
+            status = await connection.fetchval(
+                "SELECT status FROM moderation_results WHERE id = $1 AND item_id = $2 FOR UPDATE",
+                event.task_id, event.item_id,
+            )
+            if status is None:
+                raise PermanentModerationError("Task not found for item")
+            if status != "pending":
+                return
+
+            service = ModerationService(ItemRepository(connection))
+            try:
+                result = await service.simple_predict(event.item_id)
+            except (LookupError, ValidationError) as exc:
+                raise PermanentModerationError(str(exc)) from exc
+
+            await connection.execute(
+                """
+                UPDATE moderation_results
+                SET status = 'completed', is_violation = $2, processed_at = now()
+                WHERE id = $1
+                """,
+                event.task_id, result,
+            )
+    except (
+        OSError, asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError,
+        asyncpg.TooManyConnectionsError, asyncpg.QueryCanceledError,
+        asyncpg.TransactionRollbackError,
+    ) as exc:
+        raise TemporaryModerationError(str(exc)) from exc
+
+
+async def handle_with_retry(pool, event: ModerationEvent):
+    """Return (error, attempts) on failure, or None after successful processing."""
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            await handle_event(pool, event)
+            return
+        except PermanentModerationError as exc:
+            return exc, attempt + 1
+        except TemporaryModerationError as exc:
+            if attempt + 1 == MAX_ATTEMPTS:
+                return exc, attempt + 1
+            logger.warning("Temporary error on event %s: %s", event.event_id, exc)
+            await asyncio.sleep(backoff_delay(attempt))
+
+
+async def send_to_dlq(producer, message, error: Exception, attempts: int) -> None:
+    try:
+        original = json.loads(message.value)
+    except (ValueError, TypeError):
+        original = None
+        if message.value is not None:
+            original = {"base64": base64.b64encode(message.value).decode("ascii")}
+    payload = {
+        "original": original,
+        "error_type": type(error).__name__,
+        "error": str(error),
+        "attempts": attempts,
+        "failed_at": datetime.now(timezone.utc).isoformat(),
+        "source": {"topic": message.topic, "partition": message.partition, "offset": message.offset},
+    }
+    await producer.send_and_wait(MODERATION_DLQ_TOPIC, key=message.key, value=json.dumps(payload).encode())
+
+
+async def find_original_event(pool, raw: bytes | None) -> ModerationEvent | None:
+    try:
+        event_id = UUID(json.loads(raw)["event_id"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+    async with pool.acquire(timeout=5) as connection:
+        payload = await connection.fetchval(
+            "SELECT payload FROM outbox WHERE event_id = $1 AND topic = $2",
+            event_id, MODERATION_TOPIC,
+        )
+    if payload is None:
+        return None
+    try:
+        return ModerationEvent.model_validate_json(payload)
+    except ValidationError:
+        return None
+
+
+async def process_message(pool, producer, message) -> None:
+    try:
+        event = ModerationEvent.model_validate_json(message.value)
+    except ValidationError as exc:
+        error = PermanentModerationError(str(exc))
+        # Recover task identifiers from the original outbox row when possible.
+        event = await find_original_event(pool, message.value)
+        if event is None:
+            await send_to_dlq(producer, message, error, 1)
+            return
+        failure = error, 1
+    else:
+        failure = await handle_with_retry(pool, event)
+        if failure is None:
+            return
+
+    error, attempts = failure
+    async with pool.acquire(timeout=5) as connection, connection.transaction():
+        if not await claim_event(connection, event.event_id):
+            return
+        # The offset stays uncommitted if publishing or saving the failure fails.
+        await send_to_dlq(producer, message, error, attempts)
+        await connection.execute(
+            """
+            UPDATE moderation_results
+            SET status = 'failed', error_message = $3, processed_at = now()
+            WHERE id = $1 AND item_id = $2 AND status = 'pending'
+            """,
+            event.task_id, event.item_id, str(error),
+        )
+
+
+async def consume(pool, producer, consumer) -> None:
+    async for message in consumer:
+        await process_message(pool, producer, message)
+        partition = TopicPartition(message.topic, message.partition)
+        await consumer.commit({partition: message.offset + 1})
+
+
+async def main() -> None:
+    while True:
+        try:
+            async with (
+                asyncpg.create_pool(DATABASE_URL, min_size=0, max_size=1, timeout=5) as pool,
+                running_client(AIOKafkaProducer(
+                    bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS, acks="all",
+                )) as producer,
+                running_client(AIOKafkaConsumer(
+                    MODERATION_TOPIC, bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+                    group_id="moderation-worker", enable_auto_commit=False,
+                    auto_offset_reset="earliest",
+                )) as consumer,
+            ):
+                await consume(pool, producer, consumer)
+        except (KafkaError, asyncpg.PostgresError, OSError) as exc:
+            logger.warning("Worker disconnected, retrying in 5 seconds: %s", exc)
+            await asyncio.sleep(5)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
