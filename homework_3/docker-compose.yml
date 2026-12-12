@@ -54,6 +54,21 @@ services:
     ports:
       - "8080:8080"
 
+  redis:
+    image: redis:7.4-alpine
+    restart: always
+    command: ["redis-server", "--databases", "1"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
 volumes:
   pg_data:
   redpanda_data:
+  redis_data:
