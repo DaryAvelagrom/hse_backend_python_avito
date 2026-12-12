@@ -15,13 +15,19 @@ import pytest_asyncio
 from aiokafka import ConsumerRecord, TopicPartition
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 import audit
+import service
 from jobs import moderation_monitor as monitor
 from jobs import moderation_worker as worker
 from jobs.outbox_cleanup import CLEANUP_LOCK_KEY, cleanup
 from jobs.outbox_relay import publish_batch
-from main import DATABASE_URL, app, get_connection
+from main import DATABASE_URL, app, get_connection, get_moderation_repository
+from prediction_cache import PredictionCache
+from schemas import ModerationResult
+from settings import REDIS_URL
 from repository import ItemRepository, ModerationRepository, UserRepository
 from settings import MODERATION_DLQ_TOPIC, MODERATION_TOPIC
 
@@ -51,12 +57,31 @@ def audit_path(monkeypatch, tmp_path):
     return path
 
 
+@pytest.fixture(autouse=True)
+def skip_model_delay(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(service, "sleep", sleep)
+    return sleep
+
+
+@pytest.fixture
+def repository(connection):
+    @asynccontextmanager
+    async def acquire():
+        yield connection
+
+    cache = AsyncMock(spec=PredictionCache)
+    cache.get.return_value = None
+    return ModerationRepository(acquire, cache)
+
+
 @pytest_asyncio.fixture
-async def client(connection):
+async def client(connection, repository):
     async def override_connection():
         yield connection
 
     app.dependency_overrides[get_connection] = override_connection
+    app.dependency_overrides[get_moderation_repository] = lambda: repository
     try:
         transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -90,6 +115,7 @@ async def item(connection, user):
     )
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verified,images,expected", [
     (True, 0, False), (True, 1, False), (True, 5, False),
@@ -111,6 +137,7 @@ async def test_predictions(client, connection, item, verified, images, expected)
     assert response.json() is expected
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_missing_item(client):
     response = await client.post("/simple_predict", params={"item_id": 1})
@@ -118,6 +145,7 @@ async def test_missing_item(client):
     assert response.json() == {"detail": "Item not found"}
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("item_id", [0, -1, "abc", "1.5", "true", "", 2147483648])
 async def test_invalid_item_id(client, item_id):
@@ -125,12 +153,14 @@ async def test_invalid_item_id(client, item_id):
     assert response.status_code == 400
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_required_item_id(client):
     response = await client.post("/simple_predict")
     assert response.status_code == 400
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_create_user(connection, user):
     result = await UserRepository(connection).get(user["id"])
@@ -140,11 +170,13 @@ async def test_create_user(connection, user):
     }
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_missing_user(connection):
     assert await UserRepository(connection).get(1) is None
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_create_item(connection, user, item):
     result = await ItemRepository(connection).get_for_prediction(item["id"])
@@ -155,6 +187,7 @@ async def test_create_item(connection, user, item):
     }
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_correct_seller_is_joined(client, connection, item):
     other_user = await UserRepository(connection).create("Анна", "Иванова", True)
@@ -167,6 +200,7 @@ async def test_correct_seller_is_joined(client, connection, item):
     assert response.json() is True
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_prediction_uses_one_query(client, item):
     connection = AsyncMock()
@@ -189,6 +223,7 @@ async def test_prediction_uses_one_query(client, item):
     assert connection.fetchrow.call_args.args[1] == item["id"]
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_repository_error(client, monkeypatch):
     monkeypatch.setattr(
@@ -199,18 +234,21 @@ async def test_repository_error(client, monkeypatch):
     assert response.json() == {"detail": "Internal server error"}
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_unknown_seller(connection):
     with pytest.raises(asyncpg.ForeignKeyViolationError):
         await ItemRepository(connection).create(1, "Книга", "Учебник", 1, 0)
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_negative_violations(connection):
     with pytest.raises(asyncpg.CheckViolationError):
         await UserRepository(connection).create("Иван", "Иванов", False, -1)
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("category,images", [(0, 0), (1, -1)])
 async def test_invalid_item_values(connection, user, category, images):
@@ -220,6 +258,7 @@ async def test_invalid_item_values(connection, user, category, images):
         )
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", [
     "seller_id", "is_verified_seller", "item_id", "name",
@@ -231,6 +270,7 @@ async def test_required_predict_fields(client, payload, field):
     assert response.status_code == 400
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field,value", [
     ("seller_id", "1"), ("seller_id", True), ("seller_id", 0),
@@ -246,6 +286,7 @@ async def test_invalid_predict_fields(client, payload, field, value):
     assert response.status_code == 400
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_invalid_json(client):
     response = await client.post(
@@ -254,6 +295,7 @@ async def test_invalid_json(client):
     assert response.status_code == 400
 
 
+@pytest.mark.integration
 def test_pool_lifecycle(payload):
     with TestClient(app) as client:
         response = client.post("/predict", json=payload)
@@ -263,6 +305,7 @@ def test_pool_lifecycle(payload):
     assert app.state.pool.is_closing()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_async_predict_creates_task_and_event(client, connection, item):
     response = await client.post("/async_predict", json={"item_id": item["id"]})
@@ -284,6 +327,7 @@ async def test_async_predict_creates_task_and_event(client, connection, item):
     }
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_async_predict_missing_item(client, connection):
     response = await client.post("/async_predict", json={"item_id": 1})
@@ -291,6 +335,7 @@ async def test_async_predict_missing_item(client, connection):
     assert await connection.fetchval("SELECT count(*) FROM outbox") == 0
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body", [{}, {"item_id": 0}, {"item_id": -1}, {"item_id": True},
                                  {"item_id": "1"}, {"item_id": 1.5}, {"item_id": 2147483648}])
@@ -299,6 +344,7 @@ async def test_async_predict_validation(client, body):
     assert response.status_code == 400
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,violation,error", [
     ("pending", None, None), ("completed", False, None), ("failed", None, "Item not found"),
@@ -318,6 +364,7 @@ async def test_moderation_result(client, connection, item, status, violation, er
     }
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path_id,status", [(1, 404), (0, 400), (-1, 400),
                                            ("abc", 400), (2147483648, 400)])
@@ -326,6 +373,7 @@ async def test_moderation_result_missing_or_invalid(client, path_id, status):
     assert response.status_code == status
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_task_rolls_back_if_outbox_insert_fails(client, connection, item):
     await connection.execute("ALTER TABLE outbox ADD CHECK (false)")
@@ -335,8 +383,8 @@ async def test_task_rolls_back_if_outbox_insert_fails(client, connection, item):
 
 
 @pytest_asyncio.fixture
-async def queued_task(connection, item):
-    task = await ModerationRepository(connection).create_task(item["id"])
+async def queued_task(connection, item, repository):
+    task = await repository.create_task(item["id"])
     event = await connection.fetchrow("SELECT * FROM outbox")
     message = ConsumerRecord(
         topic=MODERATION_TOPIC, partition=1, offset=10, timestamp=0, timestamp_type=0,
@@ -363,6 +411,7 @@ def pool(connection):
     return Pool()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_relay_publishes_only_unpublished_events(connection, queued_task, producer):
     _, message = queued_task
@@ -374,6 +423,7 @@ async def test_relay_publishes_only_unpublished_events(connection, queued_task, 
     )
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_relay_keeps_event_unpublished_when_send_fails(connection, queued_task, producer):
     producer.send_and_wait.side_effect = TimeoutError("Kafka unavailable")
@@ -382,25 +432,27 @@ async def test_relay_keeps_event_unpublished_when_send_fails(connection, queued_
     assert await connection.fetchval("SELECT published_at FROM outbox") is None
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
-async def test_worker_skips_duplicate(connection, pool, queued_task, producer, monkeypatch):
+async def test_worker_skips_duplicate(connection, repository, pool, queued_task, producer, monkeypatch):
     task_id, message = queued_task
     predict = AsyncMock(return_value=True)
     monkeypatch.setattr(worker.ModerationService, "simple_predict", predict)
     await worker.process_message(pool, producer, message)
     await worker.process_message(pool, producer, message)
-    task = await ModerationRepository(connection).get_result(task_id)
-    assert task["status"] == "completed"
-    assert task["is_violation"] is True
+    task = await repository.get_result(task_id)
+    assert task.status == "completed"
+    assert task.is_violation is True
     assert await connection.fetchval("SELECT count(*) FROM processed_events") == 1
     predict.assert_awaited_once()
     producer.send_and_wait.assert_not_awaited()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("succeeds", [True, False])
 async def test_worker_retries_temporary_error(
-    connection, pool, queued_task, producer, monkeypatch, succeeds
+    repository, pool, queued_task, producer, monkeypatch, succeeds
 ):
     task_id, message = queued_task
     error = worker.TemporaryModerationError("Model busy")
@@ -413,21 +465,22 @@ async def test_worker_retries_temporary_error(
 
     assert predict.await_count == 3
     assert sleep.await_count == 2
-    task = await ModerationRepository(connection).get_result(task_id)
+    task = await repository.get_result(task_id)
     if succeeds:
-        assert task["status"] == "completed"
-        assert task["is_violation"] is True
+        assert task.status == "completed"
+        assert task.is_violation is True
         producer.send_and_wait.assert_not_awaited()
     else:
-        assert task["status"] == "failed"
-        assert task["error_message"] == "Model busy"
+        assert task.status == "failed"
+        assert task.error_message == "Model busy"
         producer.send_and_wait.assert_awaited_once()
         assert json.loads(producer.send_and_wait.call_args.kwargs["value"])["attempts"] == 3
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_worker_sends_deleted_item_to_dlq_without_retry(
-    connection, item, pool, queued_task, producer, monkeypatch
+    connection, repository, item, pool, queued_task, producer, monkeypatch
 ):
     task_id, message = queued_task
     await connection.execute("DELETE FROM items WHERE id = $1", item["id"])
@@ -437,10 +490,10 @@ async def test_worker_sends_deleted_item_to_dlq_without_retry(
     await worker.process_message(pool, producer, message)
 
     sleep.assert_not_awaited()
-    task = await ModerationRepository(connection).get_result(task_id)
-    assert task["status"] == "failed"
-    assert task["is_violation"] is None
-    assert task["error_message"] == "Item not found"
+    task = await repository.get_result(task_id)
+    assert task.status == "failed"
+    assert task.is_violation is None
+    assert task.error_message == "Item not found"
     producer.send_and_wait.assert_awaited_once()
     args, kwargs = producer.send_and_wait.call_args
     assert args == (MODERATION_DLQ_TOPIC,)
@@ -454,9 +507,10 @@ async def test_worker_sends_deleted_item_to_dlq_without_retry(
     assert payload["source"] == {"topic": MODERATION_TOPIC, "partition": 1, "offset": 10}
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_worker_commits_offset_after_dlq_ack(
-    connection, item, pool, queued_task, producer
+    connection, repository, item, pool, queued_task, producer
 ):
     task_id, message = queued_task
     await connection.execute("DELETE FROM items WHERE id = $1", item["id"])
@@ -471,7 +525,7 @@ async def test_worker_commits_offset_after_dlq_ack(
         await worker.consume(pool, producer, consumer, stopping)
     consumer.commit.assert_not_awaited()
     assert await connection.fetchval("SELECT count(*) FROM processed_events") == 0
-    assert (await ModerationRepository(connection).get_result(task_id))["status"] == "pending"
+    assert (await repository.get_result(task_id)).status == "pending"
 
     producer.send_and_wait.side_effect = None
     await worker.consume(pool, producer, consumer, stopping)
@@ -487,6 +541,7 @@ def test_backoff_delay(monkeypatch, attempt, base_delay, jitter):
     uniform.assert_called_once_with(0, worker.BACKOFF_JITTER)
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_simple_prediction_audit_log(client, item, audit_path):
     response = await client.post("/simple_predict", params={"item_id": item["id"]})
@@ -498,6 +553,7 @@ async def test_simple_prediction_audit_log(client, item, audit_path):
     assert record["endpoint"] == "/simple_predict"
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_worker_sends_invalid_json_to_dlq(pool, queued_task, producer):
     _, message = queued_task
@@ -518,6 +574,7 @@ def monitor_paths(tmp_path, monkeypatch):
     return log, lock
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_monitor_reports_stuck_task(connection, item, queued_task, monitor_paths, monkeypatch):
     await connection.execute(
@@ -570,8 +627,9 @@ async def test_monitor_skips_overlapping_run(monitor_paths, monkeypatch):
     assert not log.exists()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
-async def test_worker_marks_known_task_failed_for_invalid_event(connection, pool, queued_task, producer):
+async def test_worker_marks_known_task_failed_for_invalid_event(repository, pool, queued_task, producer):
     task_id, message = queued_task
     payload = json.loads(message.value)
     payload.pop("task_id")
@@ -579,13 +637,14 @@ async def test_worker_marks_known_task_failed_for_invalid_event(connection, pool
 
     await worker.process_message(pool, producer, invalid_message)
 
-    task = await ModerationRepository(connection).get_result(task_id)
-    assert task["status"] == "failed"
-    assert "task_id" in task["error_message"]
+    task = await repository.get_result(task_id)
+    assert task.status == "failed"
+    assert "task_id" in task.error_message
     producer.send_and_wait.assert_awaited_once()
     assert json.loads(producer.send_and_wait.call_args.kwargs["value"])["attempts"] == 1
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_worker_stops_after_committing_current_message(queued_task, producer, monkeypatch):
     _, message = queued_task
@@ -607,6 +666,7 @@ async def test_worker_stops_after_committing_current_message(queued_task, produc
     consumer.commit.assert_awaited_once_with({partition: message.offset + 1})
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_cleanup_keeps_unpublished_and_recent_rows(connection):
     old_id, recent_id, pending_id = uuid4(), uuid4(), uuid4()
@@ -634,6 +694,7 @@ async def test_cleanup_keeps_unpublished_and_recent_rows(connection):
     assert await connection.fetchval("SELECT event_id FROM processed_events") == recent_id
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_cleanup_skips_locked_job(connection):
     other = await asyncpg.connect(os.getenv("TEST_DATABASE_URL", DATABASE_URL))
@@ -642,3 +703,169 @@ async def test_cleanup_skips_locked_job(connection):
         assert await cleanup(connection) is False
     finally:
         await other.close()
+
+
+@pytest.mark.asyncio
+async def test_model_delay_is_awaited(payload, skip_model_delay, monkeypatch):
+    uniform = Mock(return_value=1.5)
+    monkeypatch.setattr(service.random, "uniform", uniform)
+    await service.ModerationService(None).predict(service.PredictRequest(**payload))
+    uniform.assert_called_once_with(0.1, 6.0)
+    skip_model_delay.assert_awaited_once_with(1.5)
+
+
+@pytest.fixture
+def mocked_storage():
+    connection = AsyncMock()
+    connection.transaction = Mock(return_value=AsyncMock())
+    manager = AsyncMock()
+    manager.__aenter__.return_value = connection
+    acquire = Mock(return_value=manager)
+    cache = AsyncMock(spec=PredictionCache)
+    cache.get.return_value = None
+    return ModerationRepository(acquire, cache), acquire, connection, cache
+
+
+@pytest.mark.asyncio
+async def test_repository_returns_cached_false_result_without_postgres(mocked_storage):
+    repository, acquire, _, cache = mocked_storage
+    result = ModerationResult(task_id=7, status="completed", is_violation=False, error_message=None)
+    cache.get.return_value = result
+
+    assert await repository.get_result(7) == result
+
+    cache.get.assert_awaited_once_with(7)
+    acquire.assert_not_called()
+    cache.set.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending", "completed", "failed", None])
+async def test_repository_cache_miss(mocked_storage, status):
+    repository, _, connection, cache = mocked_storage
+    result = None if status is None else ModerationResult(
+        task_id=7, status=status, is_violation=True if status == "completed" else None,
+        error_message="failed" if status == "failed" else None,
+    )
+    connection.fetchrow.return_value = result.model_dump() if result else None
+
+    assert await repository.get_result(7) == result
+
+    cache.get.assert_awaited_once_with(7)
+    assert connection.fetchrow.call_args.args[1] == 7
+    if status in ("completed", "failed"):
+        cache.set.assert_awaited_once_with(result)
+    else:
+        cache.set.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_repository_read_falls_back_when_redis_unavailable(mocked_storage):
+    repository, _, connection, cache = mocked_storage
+    result = ModerationResult(task_id=7, status="completed", is_violation=True, error_message=None)
+    cache.get.side_effect = RedisConnectionError("offline")
+    cache.set.side_effect = RedisConnectionError("offline")
+    connection.fetchrow.return_value = result.model_dump()
+
+    assert await repository.get_result(7) == result
+
+
+@pytest.mark.asyncio
+async def test_repository_close_invalidates_deleted_task_ids(mocked_storage):
+    repository, _, connection, cache = mocked_storage
+    connection.fetchval.return_value = 10
+    connection.fetch.return_value = [{"id": 7}, {"id": 8}]
+
+    assert await repository.close_item(10) is True
+
+    assert connection.fetch.call_args.args[1] == 10
+    cache.delete.assert_awaited_once_with([7, 8])
+
+
+@pytest_asyncio.fixture
+async def redis_cache():
+    async with Redis.from_url(os.getenv("TEST_REDIS_URL", REDIS_URL)) as redis:
+        cache = PredictionCache(redis, prefix=f"test:{uuid4()}:")
+        try:
+            yield cache
+        finally:
+            keys = [key async for key in redis.scan_iter(match=f"{cache.prefix}*")]
+            if keys:
+                await redis.delete(*keys)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_redis_storage_round_trip_ttl_and_deletion(redis_cache):
+    result = ModerationResult(task_id=7, status="completed", is_violation=False, error_message=None)
+    assert await redis_cache.get(7) is None
+    await redis_cache.set(result)
+    assert await redis_cache.get(7) == result
+    assert 0 < await redis_cache.client.ttl(f"{redis_cache.prefix}7") <= redis_cache.TTL_SECONDS
+    await redis_cache.delete([7])
+    assert await redis_cache.get(7) is None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_item_id,expected", [(0, 400), (-1, 400), ("abc", 400), (1, 404)])
+async def test_close_rejects_missing_or_invalid_item(client, invalid_item_id, expected):
+    response = await client.post("/close", params={"item_id": invalid_item_id})
+    assert response.status_code == expected
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_closure_invalidates_redis_and_removes_predictions(
+    client, connection, repository, item, user, redis_cache, pool, producer, queued_task
+):
+    repository.cache = redis_cache
+    item_id = item["id"]
+    task_id, message = queued_task
+    other_item = await ItemRepository(connection).create(user["id"], "Book", "Used", 1, 2)
+    other_task = await repository.create_task(other_item["id"])
+
+    url = f"/moderation_result/{task_id}"
+    assert (await client.get(url)).json()["status"] == "pending"
+    assert await redis_cache.get(task_id) is None
+    await worker.process_message(pool, producer, message)
+    assert (await client.get(url)).json()["status"] == "completed"
+    assert (await redis_cache.get(task_id)).is_violation is True
+    pending = await repository.create_task(item_id)
+
+    for _ in range(2):
+        response = await client.post("/close", params={"item_id": item_id})
+        assert response.status_code == 204
+
+    assert await connection.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id)
+    assert await redis_cache.get(task_id) is None
+    assert (await client.get(url)).status_code == 404
+    assert (await client.get(f'/moderation_result/{pending["task_id"]}')).status_code == 404
+    assert (await client.get(f'/moderation_result/{other_task["task_id"]}')).status_code == 200
+    assert (await client.post("/async_predict", json={"item_id": item_id})).status_code == 404
+    assert (await client.post("/simple_predict", params={"item_id": item_id})).status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_close_rolls_back_if_redis_invalidation_fails(client, connection, item, repository):
+    task = await repository.create_task(item["id"])
+    repository.cache.delete.side_effect = RedisConnectionError("offline")
+
+    response = await client.post("/close", params={"item_id": item["id"]})
+
+    assert response.status_code == 503
+    assert not await connection.fetchval("SELECT is_closed FROM items WHERE id = $1", item["id"])
+    assert await repository.get_result(task["task_id"]) is not None
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_worker_discards_queued_task_for_closed_item(
+    repository, item, pool, producer, queued_task
+):
+    task_id, message = queued_task
+    await repository.close_item(item["id"])
+    await worker.process_message(pool, producer, message)
+    assert await repository.get_result(task_id) is None
+    producer.send_and_wait.assert_not_awaited()

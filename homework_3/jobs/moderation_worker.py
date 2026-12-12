@@ -62,6 +62,8 @@ async def handle_event(pool, event: ModerationEvent) -> None:
                 event.task_id, event.item_id,
             )
             if status is None:
+                if await connection.fetchval("SELECT is_closed FROM items WHERE id = $1", event.item_id):
+                    return
                 raise PermanentModerationError("Task not found for item")
             if status != "pending":
                 return
