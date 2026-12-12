@@ -6,3 +6,4 @@ yandex-pgmigrate>=1.0.10,<2.0
 pytest>=8.4,<10.0
 pytest-asyncio>=1.0,<2.0
 httpx>=0.28,<1.0
+aiokafka>=0.12,<1.0
