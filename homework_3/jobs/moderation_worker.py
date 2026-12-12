@@ -3,11 +3,12 @@ import base64
 import json
 import logging
 import random
+import signal
 from datetime import datetime, timezone
 from uuid import UUID
 
 import asyncpg
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import KafkaError
 from pydantic import ValidationError
 
@@ -171,15 +172,19 @@ async def process_message(pool, producer, message) -> None:
         )
 
 
-async def consume(pool, producer, consumer) -> None:
-    async for message in consumer:
-        await process_message(pool, producer, message)
-        partition = TopicPartition(message.topic, message.partition)
-        await consumer.commit({partition: message.offset + 1})
+async def consume(pool, producer, consumer, stopping: asyncio.Event) -> None:
+    while not stopping.is_set():
+        batches = await consumer.getmany(timeout_ms=500, max_records=1)
+        for partition, messages in batches.items():
+            for message in messages:
+                if stopping.is_set():
+                    return
+                await process_message(pool, producer, message)
+                await consumer.commit({partition: message.offset + 1})
 
 
-async def main() -> None:
-    while True:
+async def run_worker(stopping: asyncio.Event) -> None:
+    while not stopping.is_set():
         try:
             async with (
                 asyncpg.create_pool(DATABASE_URL, min_size=0, max_size=1, timeout=5) as pool,
@@ -192,15 +197,30 @@ async def main() -> None:
                     auto_offset_reset="earliest",
                 )) as consumer,
             ):
-                await consume(pool, producer, consumer)
+                await consume(pool, producer, consumer, stopping)
         except (KafkaError, asyncpg.PostgresError, OSError) as exc:
+            if stopping.is_set():
+                return
             logger.warning("Worker disconnected, retrying in 5 seconds: %s", exc)
-            await asyncio.sleep(5)
+            try:
+                await asyncio.wait_for(stopping.wait(), timeout=5)
+            except TimeoutError:
+                pass
+
+
+async def main() -> None:
+    stopping = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    signals = (signal.SIGTERM, signal.SIGINT)
+    for received_signal in signals:
+        loop.add_signal_handler(received_signal, stopping.set)
+    try:
+        await run_worker(stopping)
+    finally:
+        for received_signal in signals:
+            loop.remove_signal_handler(received_signal)
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+    asyncio.run(main())
