@@ -1,31 +1,44 @@
+import asyncio
 from contextlib import asynccontextmanager
+from functools import partial
 
 import asyncpg
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Path, Query, Request
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
+import metrics
 from audit import write_prediction
 from prediction_cache import PredictionCache
 from repository import ItemRepository, ModerationRepository
 from schemas import (
-    MAX_ID, AsyncPredictRequest, ModerationResult, ModerationTask, PredictRequest,
+    MAX_ID,
+    AsyncPredictRequest,
+    ModerationResult,
+    ModerationTask,
+    PredictRequest,
 )
-from service import ModerationService
+from service import ModelError, ModerationService
 from settings import DATABASE_URL, REDIS_URL
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with (
-        asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5) as pool,
-        Redis.from_url(REDIS_URL, socket_connect_timeout=1, socket_timeout=1) as redis,
+        asyncpg.create_pool(DATABASE_URL, min_size=0, max_size=5) as pool,
+        Redis.from_url(
+            REDIS_URL, socket_connect_timeout=0.15, socket_timeout=0.15, retry=Retry(NoBackoff(), 0)
+        ) as redis,
     ):
         app.state.pool = pool
         app.state.prediction_cache = PredictionCache(redis)
+        metrics.pool_used.set_function(lambda: pool.get_size() - pool.get_idle_size())
         yield
 
 
@@ -42,17 +55,72 @@ async def internal_error_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
-async def get_connection(request: Request):
-    async with request.app.state.pool.acquire() as connection:
+app.middleware("http")(metrics.monitor)
+
+
+@app.get("/metrics", include_in_schema=False)
+async def export_metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+@app.get("/health/live")
+async def live():
+    return {"status": "ok"}
+
+
+@app.get("/health/ready")
+async def ready(request: Request):
+    try:
+        async with asyncio.timeout(0.5):
+            await request.app.state.pool.fetchval("SELECT 1")
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError):
+        return JSONResponse({"status": "unavailable", "dependency": "postgres"}, status_code=503)
+    try:
+        await request.app.state.prediction_cache.client.ping()
+    except (RedisError, OSError):
+        return {"status": "degraded", "dependency": "redis"}
+    return {"status": "ok"}
+
+
+@app.exception_handler(ModelError)
+async def model_error(request, exc):
+    return JSONResponse({"detail": f"{exc}. Try /async_predict"}, status_code=503)
+
+
+@asynccontextmanager
+async def acquire(pool):
+    try:
+        connection = await pool.acquire(timeout=0.3)
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        raise HTTPException(503, "Database unavailable") from exc
+    try:
         yield connection
+    finally:
+        await pool.release(connection)
 
 
-def get_moderation_service(connection=Depends(get_connection)):
-    return ModerationService(ItemRepository(connection))
+class PooledItems:
+    def __init__(self, pool):
+        self.pool = pool
+
+    async def get_for_prediction(self, item_id):
+        async with acquire(self.pool) as connection:
+            return await ItemRepository(connection).get_for_prediction(item_id)
+
+
+async def get_items(request: Request):
+    return PooledItems(request.app.state.pool)
+
+
+async def get_moderation_service(request: Request, items=Depends(get_items)):
+    cache = getattr(request.app.state, "prediction_cache", None)
+    return ModerationService(items, cache.client if cache else None)
 
 
 def get_moderation_repository(request: Request) -> ModerationRepository:
-    return ModerationRepository(request.app.state.pool.acquire, request.app.state.prediction_cache)
+    return ModerationRepository(
+        partial(acquire, request.app.state.pool), request.app.state.prediction_cache
+    )
 
 
 @app.post("/predict", response_model=bool)
@@ -109,7 +177,8 @@ async def close_item(
 ):
     try:
         closed = await repository.close_item(item_id)
-    except RedisError:
+    except (RedisError, OSError):
+        metrics.cache.labels("error").inc()
         raise HTTPException(status_code=503, detail="Could not invalidate cached results")
     if not closed:
         raise HTTPException(status_code=404, detail="Item not found")

@@ -15,6 +15,7 @@ import pytest_asyncio
 from aiokafka import ConsumerRecord, TopicPartition
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from prometheus_client import REGISTRY
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
@@ -24,7 +25,7 @@ from jobs import moderation_monitor as monitor
 from jobs import moderation_worker as worker
 from jobs.outbox_cleanup import CLEANUP_LOCK_KEY, cleanup
 from jobs.outbox_relay import publish_batch
-from main import DATABASE_URL, app, get_connection, get_moderation_repository
+from main import DATABASE_URL, app, get_items, get_moderation_repository
 from prediction_cache import PredictionCache
 from schemas import ModerationResult
 from settings import REDIS_URL
@@ -78,9 +79,9 @@ def repository(connection):
 @pytest_asyncio.fixture
 async def client(connection, repository):
     async def override_connection():
-        yield connection
+        yield ItemRepository(connection)
 
-    app.dependency_overrides[get_connection] = override_connection
+    app.dependency_overrides[get_items] = override_connection
     app.dependency_overrides[get_moderation_repository] = lambda: repository
     try:
         transport = ASGITransport(app=app, raise_app_exceptions=False)
@@ -212,9 +213,9 @@ async def test_prediction_uses_one_query(client, item):
     }
 
     async def override_connection():
-        yield connection
+        yield ItemRepository(connection)
 
-    app.dependency_overrides[get_connection] = override_connection
+    app.dependency_overrides[get_items] = override_connection
     response = await client.post("/simple_predict", params={"item_id": item["id"]})
     assert response.status_code == 200
     assert response.json() is True
@@ -437,7 +438,7 @@ async def test_relay_keeps_event_unpublished_when_send_fails(connection, queued_
 async def test_worker_skips_duplicate(connection, repository, pool, queued_task, producer, monkeypatch):
     task_id, message = queued_task
     predict = AsyncMock(return_value=True)
-    monkeypatch.setattr(worker.ModerationService, "simple_predict", predict)
+    monkeypatch.setattr(worker.ModerationService, "predict", predict)
     await worker.process_message(pool, producer, message)
     await worker.process_message(pool, producer, message)
     task = await repository.get_result(task_id)
@@ -458,10 +459,14 @@ async def test_worker_retries_temporary_error(
     error = worker.TemporaryModerationError("Model busy")
     predict = AsyncMock(side_effect=[error, error, True if succeeds else error])
     sleep = AsyncMock()
-    monkeypatch.setattr(worker.ModerationService, "simple_predict", predict)
+    monkeypatch.setattr(worker.ModerationService, "predict", predict)
     monkeypatch.setattr(worker.asyncio, "sleep", sleep)
 
+    before = REGISTRY.get_sample_value("moderation_retries_total")
+    dead = REGISTRY.get_sample_value("moderation_dlq_total")
     await worker.process_message(pool, producer, message)
+    assert REGISTRY.get_sample_value("moderation_retries_total") - before == 2
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dead == int(not succeeds)
 
     assert predict.await_count == 3
     assert sleep.await_count == 2
@@ -869,3 +874,18 @@ async def test_worker_discards_queued_task_for_closed_item(
     await worker.process_message(pool, producer, message)
     assert await repository.get_result(task_id) is None
     producer.send_and_wait.assert_not_awaited()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_worker_timeout_is_temporary(monkeypatch, pool, queued_task):
+    import settings
+
+    _, message = queued_task
+    event = worker.ModerationEvent.model_validate_json(message.value)
+    monkeypatch.setattr(service, "sleep", asyncio.sleep)
+    monkeypatch.setattr(settings, "MODEL_DELAY_MIN_S", 0.05)
+    monkeypatch.setattr(settings, "MODEL_DELAY_MAX_S", 0.05)
+    monkeypatch.setattr(settings, "MODEL_TIMEOUT_S", 0.001)
+    with pytest.raises(worker.TemporaryModerationError, match="timed out"):
+        await worker.handle_event(pool, event)

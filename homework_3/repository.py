@@ -6,6 +6,8 @@ import asyncpg
 from pydantic import ValidationError
 from redis.exceptions import RedisError
 
+import metrics
+
 from prediction_cache import PredictionCache
 from schemas import ModerationEvent, ModerationResult
 from settings import MODERATION_TOPIC
@@ -95,9 +97,11 @@ class ModerationRepository:
     async def get_result(self, task_id: int) -> ModerationResult | None:
         try:
             cached = await self.cache.get(task_id)
-        except (RedisError, ValidationError):
+        except (RedisError, OSError, ValidationError):
+            metrics.cache.labels("error").inc()
             logger.warning("Could not read cached result for task %s", task_id, exc_info=True)
         else:
+            metrics.cache.labels("hit" if cached is not None else "miss").inc()
             if cached is not None:
                 return cached
 
@@ -117,7 +121,8 @@ class ModerationRepository:
             if result.status != "pending":
                 try:
                     await self.cache.set(result)
-                except RedisError:
+                except (RedisError, OSError):
+                    metrics.cache.labels("error").inc()
                     logger.warning("Could not cache result for task %s", task_id, exc_info=True)
             return result
 

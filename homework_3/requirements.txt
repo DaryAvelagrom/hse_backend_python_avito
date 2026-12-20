@@ -8,3 +8,4 @@ pytest-asyncio>=1.0,<2.0
 httpx>=0.28,<1.0
 aiokafka>=0.12,<1.0
 redis>=5,<8
+prometheus-client>=0.21,<1
