@@ -1,16 +1,27 @@
+import fcntl
+import json
 import os
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import asyncpg
 import pytest
 import pytest_asyncio
+from aiokafka import ConsumerRecord, TopicPartition
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 
+import audit
+from jobs import moderation_monitor as monitor
+from jobs import moderation_worker as worker
+from jobs.outbox_relay import publish_batch
 from main import DATABASE_URL, app, get_connection
-from repository import ItemRepository, UserRepository
+from repository import ItemRepository, ModerationRepository, UserRepository
+from settings import MODERATION_DLQ_TOPIC, MODERATION_TOPIC
 
 
 @pytest_asyncio.fixture
@@ -22,12 +33,20 @@ async def connection():
         schema = "test_" + uuid4().hex
         await connection.execute(f'CREATE SCHEMA "{schema}"')
         await connection.execute(f'SET LOCAL search_path TO "{schema}"')
-        migration = Path(__file__).parent / "db/migrations/V001__create_tables.sql"
-        await connection.execute(migration.read_text())
+        migrations = Path(__file__).parent / "db/migrations"
+        for migration in sorted(migrations.glob("V*.sql")):
+            await connection.execute(migration.read_text())
         yield connection
     finally:
         await transaction.rollback()
         await connection.close()
+
+
+@pytest.fixture(autouse=True)
+def audit_path(monkeypatch, tmp_path):
+    path = tmp_path / "predictions.jsonl"
+    monkeypatch.setattr(audit, "AUDIT_PATH", path)
+    return path
 
 
 @pytest_asyncio.fixture
@@ -240,3 +259,307 @@ def test_pool_lifecycle(payload):
         assert response.json() is True
         assert not app.state.pool.is_closing()
     assert app.state.pool.is_closing()
+
+
+@pytest.mark.asyncio
+async def test_async_predict_creates_task_and_event(client, connection, item):
+    response = await client.post("/async_predict", json={"item_id": item["id"]})
+    assert response.status_code == 200
+    task_id = response.json()["task_id"]
+    assert response.json() == {"task_id": task_id, "status": "pending"}
+
+    task = await connection.fetchrow("SELECT * FROM moderation_results WHERE id = $1", task_id)
+    event = await connection.fetchrow("SELECT * FROM outbox")
+    assert task["item_id"] == item["id"]
+    assert event["topic"] == MODERATION_TOPIC
+    assert event["key"] == str(item["id"])
+    assert event["published_at"] is None
+    payload = json.loads(event["payload"])
+    assert datetime.fromisoformat(payload.pop("created_at")) == task["created_at"]
+    assert payload == {
+        "event_id": str(event["event_id"]), "task_id": task_id,
+        "item_id": item["id"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_async_predict_missing_item(client, connection):
+    response = await client.post("/async_predict", json={"item_id": 1})
+    assert response.status_code == 404
+    assert await connection.fetchval("SELECT count(*) FROM outbox") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{}, {"item_id": 0}, {"item_id": -1}, {"item_id": True},
+                                 {"item_id": "1"}, {"item_id": 1.5}, {"item_id": 2147483648}])
+async def test_async_predict_validation(client, body):
+    response = await client.post("/async_predict", json=body)
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,violation,error", [
+    ("pending", None, None), ("completed", False, None), ("failed", None, "Item not found"),
+])
+async def test_moderation_result(client, connection, item, status, violation, error):
+    task_id = await connection.fetchval(
+        """
+        INSERT INTO moderation_results (item_id, status, is_violation, error_message)
+        VALUES ($1, $2, $3, $4) RETURNING id
+        """,
+        item["id"], status, violation, error,
+    )
+    response = await client.get(f"/moderation_result/{task_id}")
+    assert response.status_code == 200
+    assert response.json() == {
+        "task_id": task_id, "status": status, "is_violation": violation, "error_message": error,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_id,status", [(1, 404), (0, 400), (-1, 400),
+                                           ("abc", 400), (2147483648, 400)])
+async def test_moderation_result_missing_or_invalid(client, path_id, status):
+    response = await client.get(f"/moderation_result/{path_id}")
+    assert response.status_code == status
+
+
+@pytest.mark.asyncio
+async def test_task_rolls_back_if_outbox_insert_fails(client, connection, item):
+    await connection.execute("ALTER TABLE outbox ADD CHECK (false)")
+    response = await client.post("/async_predict", json={"item_id": item["id"]})
+    assert response.status_code == 500
+    assert await connection.fetchval("SELECT count(*) FROM moderation_results") == 0
+
+
+@pytest_asyncio.fixture
+async def queued_task(connection, item):
+    task = await ModerationRepository(connection).create_task(item["id"])
+    event = await connection.fetchrow("SELECT * FROM outbox")
+    message = ConsumerRecord(
+        topic=MODERATION_TOPIC, partition=1, offset=10, timestamp=0, timestamp_type=0,
+        key=event["key"].encode(), value=event["payload"].encode(), checksum=None,
+        serialized_key_size=len(event["key"]), serialized_value_size=len(event["payload"]),
+        headers=(),
+    )
+    return task["task_id"], message
+
+
+@pytest.fixture
+def producer():
+    return AsyncMock()
+
+
+@pytest.fixture
+def pool(connection):
+    # Reuse the fixture connection and its isolated schema instead of taking a new connection.
+    class Pool:
+        @asynccontextmanager
+        async def acquire(self, *, timeout):
+            yield connection
+
+    return Pool()
+
+
+@pytest.mark.asyncio
+async def test_relay_publishes_only_unpublished_events(connection, queued_task, producer):
+    _, message = queued_task
+    assert await publish_batch(connection, producer) == 1
+    assert await connection.fetchval("SELECT published_at FROM outbox") is not None
+    assert await publish_batch(connection, producer) == 0
+    producer.send_and_wait.assert_awaited_once_with(
+        MODERATION_TOPIC, key=message.key, value=message.value
+    )
+
+
+@pytest.mark.asyncio
+async def test_relay_keeps_event_unpublished_when_send_fails(connection, queued_task, producer):
+    producer.send_and_wait.side_effect = TimeoutError("Kafka unavailable")
+    with pytest.raises(TimeoutError):
+        await publish_batch(connection, producer)
+    assert await connection.fetchval("SELECT published_at FROM outbox") is None
+
+
+@pytest.mark.asyncio
+async def test_worker_skips_duplicate(connection, pool, queued_task, producer, monkeypatch):
+    task_id, message = queued_task
+    predict = AsyncMock(return_value=True)
+    monkeypatch.setattr(worker.ModerationService, "simple_predict", predict)
+    await worker.process_message(pool, producer, message)
+    await worker.process_message(pool, producer, message)
+    task = await ModerationRepository(connection).get_result(task_id)
+    assert task["status"] == "completed"
+    assert task["is_violation"] is True
+    assert await connection.fetchval("SELECT count(*) FROM processed_events") == 1
+    predict.assert_awaited_once()
+    producer.send_and_wait.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("succeeds", [True, False])
+async def test_worker_retries_temporary_error(
+    connection, pool, queued_task, producer, monkeypatch, succeeds
+):
+    task_id, message = queued_task
+    error = worker.TemporaryModerationError("Model busy")
+    predict = AsyncMock(side_effect=[error, error, True if succeeds else error])
+    sleep = AsyncMock()
+    monkeypatch.setattr(worker.ModerationService, "simple_predict", predict)
+    monkeypatch.setattr(worker.asyncio, "sleep", sleep)
+
+    await worker.process_message(pool, producer, message)
+
+    assert predict.await_count == 3
+    assert sleep.await_count == 2
+    task = await ModerationRepository(connection).get_result(task_id)
+    if succeeds:
+        assert task["status"] == "completed"
+        assert task["is_violation"] is True
+        producer.send_and_wait.assert_not_awaited()
+    else:
+        assert task["status"] == "failed"
+        assert task["error_message"] == "Model busy"
+        producer.send_and_wait.assert_awaited_once()
+        assert json.loads(producer.send_and_wait.call_args.kwargs["value"])["attempts"] == 3
+
+
+@pytest.mark.asyncio
+async def test_worker_sends_deleted_item_to_dlq_without_retry(
+    connection, item, pool, queued_task, producer, monkeypatch
+):
+    task_id, message = queued_task
+    await connection.execute("DELETE FROM items WHERE id = $1", item["id"])
+    sleep = AsyncMock()
+    monkeypatch.setattr(worker.asyncio, "sleep", sleep)
+
+    await worker.process_message(pool, producer, message)
+
+    sleep.assert_not_awaited()
+    task = await ModerationRepository(connection).get_result(task_id)
+    assert task["status"] == "failed"
+    assert task["is_violation"] is None
+    assert task["error_message"] == "Item not found"
+    producer.send_and_wait.assert_awaited_once()
+    args, kwargs = producer.send_and_wait.call_args
+    assert args == (MODERATION_DLQ_TOPIC,)
+    assert kwargs["key"] == message.key
+    payload = json.loads(kwargs["value"])
+    assert payload["error_type"] == "PermanentModerationError"
+    assert payload["error"] == "Item not found"
+    assert payload["attempts"] == 1
+    assert payload["failed_at"]
+    assert payload["original"] == json.loads(message.value)
+    assert payload["source"] == {"topic": MODERATION_TOPIC, "partition": 1, "offset": 10}
+
+
+@pytest.mark.asyncio
+async def test_worker_commits_offset_after_dlq_ack(
+    connection, item, pool, queued_task, producer
+):
+    task_id, message = queued_task
+    await connection.execute("DELETE FROM items WHERE id = $1", item["id"])
+    consumer = AsyncMock()
+    consumer.__aiter__.return_value = [message]
+    producer.send_and_wait.side_effect = TimeoutError("Kafka unavailable")
+
+    with pytest.raises(TimeoutError):
+        await worker.consume(pool, producer, consumer)
+    consumer.commit.assert_not_awaited()
+    assert await connection.fetchval("SELECT count(*) FROM processed_events") == 0
+    assert (await ModerationRepository(connection).get_result(task_id))["status"] == "pending"
+
+    producer.send_and_wait.side_effect = None
+    await worker.consume(pool, producer, consumer)
+    consumer.commit.assert_awaited_once_with({TopicPartition(MODERATION_TOPIC, 1): 11})
+
+
+@pytest.mark.parametrize("attempt,base_delay", [(0, 0.5), (1, 1), (2, 2), (4, 8), (5, 10), (6, 10)])
+@pytest.mark.parametrize("jitter", [0.0, 0.25, 0.5])
+def test_backoff_delay(monkeypatch, attempt, base_delay, jitter):
+    uniform = Mock(return_value=jitter)
+    monkeypatch.setattr(worker.random, "uniform", uniform)
+    assert worker.backoff_delay(attempt) == base_delay + jitter
+    uniform.assert_called_once_with(0, worker.BACKOFF_JITTER)
+
+
+@pytest.mark.asyncio
+async def test_simple_prediction_audit_log(client, item, audit_path):
+    response = await client.post("/simple_predict", params={"item_id": item["id"]})
+    assert response.status_code == 200
+    record = json.loads(audit_path.read_text())
+    assert record["timestamp"]
+    assert record["item_id"] == item["id"]
+    assert record["is_violation"] is response.json()
+    assert record["endpoint"] == "/simple_predict"
+
+
+@pytest.mark.asyncio
+async def test_worker_sends_invalid_json_to_dlq(pool, queued_task, producer):
+    _, message = queued_task
+    await worker.process_message(pool, producer, replace(message, value=b"\xff"))
+    producer.send_and_wait.assert_awaited_once()
+    payload = json.loads(producer.send_and_wait.call_args.kwargs["value"])
+    assert payload["error_type"] == "PermanentModerationError"
+    assert payload["original"] == {"base64": "/w=="}
+    assert payload["attempts"] == 1
+
+
+@pytest.fixture
+def monitor_paths(tmp_path, monkeypatch):
+    log = tmp_path / "moderation_monitor.log"
+    lock = tmp_path / "moderation_monitor.lock"
+    monkeypatch.setattr(monitor, "LOG_PATH", log)
+    monkeypatch.setattr(monitor, "LOCK_PATH", lock)
+    return log, lock
+
+
+@pytest.mark.asyncio
+async def test_monitor_reports_stuck_task(connection, item, queued_task, monitor_paths, monkeypatch):
+    await connection.execute(
+        "UPDATE moderation_results SET created_at = now() - interval '11 minutes'"
+    )
+    await connection.execute(
+        "UPDATE outbox SET created_at = now() - interval '11 minutes'"
+    )
+    await connection.execute(
+        "INSERT INTO moderation_results (item_id, status, processed_at) VALUES ($1, 'failed', now())",
+        item["id"],
+    )
+
+    class MonitorConnection:
+        fetchrow = connection.fetchrow
+        close = AsyncMock()
+
+    monkeypatch.setattr(monitor.asyncpg, "connect", AsyncMock(return_value=MonitorConnection()))
+    await monitor.main()
+    log, _ = monitor_paths
+    result = json.loads(log.read_text())
+    assert result["ok"] is True
+    assert result["alert"] is True
+    assert result["pending_count"] == 1
+    assert result["unpublished_count"] == 1
+    assert result["oldest_pending_seconds"] >= 660
+    assert result["oldest_unpublished_seconds"] >= 660
+    assert result["failed_last_hour"] == 1
+
+
+@pytest.mark.asyncio
+async def test_monitor_reports_db_error(monitor_paths, monkeypatch):
+    monkeypatch.setattr(monitor.asyncpg, "connect", AsyncMock(side_effect=OSError("DB offline")))
+    await monitor.main()
+    log, _ = monitor_paths
+    result = json.loads(log.read_text())
+    assert result["ok"] is False
+    assert result["error"] == "DB offline"
+
+
+@pytest.mark.asyncio
+async def test_monitor_skips_overlapping_run(monitor_paths, monkeypatch):
+    collect = AsyncMock()
+    monkeypatch.setattr(monitor, "collect_metrics", collect)
+    log, lock = monitor_paths
+    with lock.open("a") as active_run:
+        fcntl.flock(active_run, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        await monitor.main()
+    collect.assert_not_awaited()
+    assert not log.exists()
