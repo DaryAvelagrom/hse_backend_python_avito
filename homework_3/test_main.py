@@ -1,3 +1,4 @@
+import asyncio
 import fcntl
 import json
 import os
@@ -18,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 import audit
 from jobs import moderation_monitor as monitor
 from jobs import moderation_worker as worker
+from jobs.outbox_cleanup import CLEANUP_LOCK_KEY, cleanup
 from jobs.outbox_relay import publish_batch
 from main import DATABASE_URL, app, get_connection
 from repository import ItemRepository, ModerationRepository, UserRepository
@@ -459,17 +461,20 @@ async def test_worker_commits_offset_after_dlq_ack(
     task_id, message = queued_task
     await connection.execute("DELETE FROM items WHERE id = $1", item["id"])
     consumer = AsyncMock()
-    consumer.__aiter__.return_value = [message]
+    partition = TopicPartition(message.topic, message.partition)
+    consumer.getmany.return_value = {partition: [message]}
+    stopping = asyncio.Event()
+    consumer.commit.side_effect = lambda offsets: stopping.set()
     producer.send_and_wait.side_effect = TimeoutError("Kafka unavailable")
 
     with pytest.raises(TimeoutError):
-        await worker.consume(pool, producer, consumer)
+        await worker.consume(pool, producer, consumer, stopping)
     consumer.commit.assert_not_awaited()
     assert await connection.fetchval("SELECT count(*) FROM processed_events") == 0
     assert (await ModerationRepository(connection).get_result(task_id))["status"] == "pending"
 
     producer.send_and_wait.side_effect = None
-    await worker.consume(pool, producer, consumer)
+    await worker.consume(pool, producer, consumer, stopping)
     consumer.commit.assert_awaited_once_with({TopicPartition(MODERATION_TOPIC, 1): 11})
 
 
@@ -579,3 +584,61 @@ async def test_worker_marks_known_task_failed_for_invalid_event(connection, pool
     assert "task_id" in task["error_message"]
     producer.send_and_wait.assert_awaited_once()
     assert json.loads(producer.send_and_wait.call_args.kwargs["value"])["attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_stops_after_committing_current_message(queued_task, producer, monkeypatch):
+    _, message = queued_task
+    partition = TopicPartition(message.topic, message.partition)
+    consumer = AsyncMock()
+    consumer.getmany.return_value = {partition: [message, replace(message, offset=message.offset + 1)]}
+    stopping = asyncio.Event()
+
+    async def finish_current(*args):
+        stopping.set()
+        await asyncio.sleep(0)
+        consumer.commit.assert_not_awaited()
+
+    process = AsyncMock(side_effect=finish_current)
+    monkeypatch.setattr(worker, "process_message", process)
+    await worker.consume(None, producer, consumer, stopping)
+
+    process.assert_awaited_once_with(None, producer, message)
+    consumer.commit.assert_awaited_once_with({partition: message.offset + 1})
+
+
+@pytest.mark.asyncio
+async def test_cleanup_keeps_unpublished_and_recent_rows(connection):
+    old_id, recent_id, pending_id = uuid4(), uuid4(), uuid4()
+    await connection.execute(
+        """
+        INSERT INTO outbox (event_id, topic, key, payload, created_at, published_at)
+        VALUES ($1, 'topic', 'key', '{}', now() - interval '3 days', now() - interval '2 days'),
+               ($2, 'topic', 'key', '{}', now() - interval '3 days', now() - interval '1 hour'),
+               ($3, 'topic', 'key', '{}', now() - interval '3 days', NULL)
+        """,
+        old_id, recent_id, pending_id,
+    )
+    await connection.execute(
+        """
+        INSERT INTO processed_events (event_id, processed_at)
+        VALUES ($1, now() - interval '8 days'), ($2, now() - interval '6 days')
+        """,
+        old_id, recent_id,
+    )
+
+    assert await cleanup(connection) is True
+    assert {row["event_id"] for row in await connection.fetch("SELECT event_id FROM outbox")} == {
+        recent_id, pending_id,
+    }
+    assert await connection.fetchval("SELECT event_id FROM processed_events") == recent_id
+
+
+@pytest.mark.asyncio
+async def test_cleanup_skips_locked_job(connection):
+    other = await asyncpg.connect(os.getenv("TEST_DATABASE_URL", DATABASE_URL))
+    try:
+        assert await other.fetchval("SELECT pg_try_advisory_lock($1::bigint)", CLEANUP_LOCK_KEY)
+        assert await cleanup(connection) is False
+    finally:
+        await other.close()
