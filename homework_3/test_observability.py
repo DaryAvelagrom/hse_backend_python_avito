@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -129,3 +130,49 @@ async def test_pool_timeout(api, monkeypatch):
     pool.acquire.side_effect = TimeoutError()
     assert (await client.post("/simple_predict?item_id=1")).status_code == 503
     pool.acquire.assert_awaited_once_with(timeout=0.3)
+
+
+async def test_trace_header(api):
+    client, _, _, tasks = api
+    first = await client.get("/health/live")
+    second = await client.get("/health/live")
+    assert first.headers["X-Request-ID"] != second.headers["X-Request-ID"]
+    tasks.get_result.side_effect = RuntimeError()
+    failed = await client.get("/moderation_result/1", headers={"X-Request-ID": "req-42"})
+    assert failed.status_code == 500
+    assert failed.headers["X-Request-ID"] == "req-42"
+
+
+async def test_bulkhead_shared_across_routes(api, monkeypatch):
+    import service
+
+    client, _, redis, _ = api
+    main.app.state.slots = asyncio.Semaphore(1)
+    monkeypatch.setattr(settings, "MODEL_QUEUE_TIMEOUT_S", .01)
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def block(delay):
+        entered.set()
+        await finish.wait()
+
+    monkeypatch.setattr(service, "sleep", block)
+    before = sample("model_rejected_total")
+    active = sample("model_in_flight")
+    payload = dict(item_id=1, seller_id=1, category=1, images_qty=0,
+                   name="a", description="b", is_verified_seller=False)
+    first = asyncio.create_task(client.post("/predict", json=payload))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert sample("model_in_flight") == active + 1
+        refused = await client.post("/simple_predict?item_id=1")
+        assert refused.status_code == 503
+        assert refused.headers["Retry-After"] == "1"
+        assert sample("model_rejected_total") == before + 1
+        redis.get.return_value = b"0"
+        assert (await client.post("/simple_predict?item_id=1")).status_code == 200
+    finally:
+        finish.set()
+        response = await first
+    assert response.status_code == 200
+    assert sample("model_in_flight") == active
+    assert not main.app.state.slots.locked()

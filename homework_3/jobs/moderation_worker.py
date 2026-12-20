@@ -13,6 +13,7 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.errors import KafkaError
 from pydantic import ValidationError
 
+from tracing import trace, json_logs
 from jobs.kafka import running_client
 from repository import ItemRepository
 from schemas import ModerationEvent, PredictRequest
@@ -95,6 +96,7 @@ async def handle_event(pool, event: ModerationEvent) -> None:
             )
         messages.labels("completed" if created else "duplicate").inc()
         if created:
+            logger.info("Completed task %s event %s", event.task_id, event.event_id)
             e2e.observe((datetime.now(timezone.utc) - created).total_seconds())
     except (
         ModelError, OSError, asyncpg.PostgresConnectionError, asyncpg.CannotConnectNowError,
@@ -160,6 +162,13 @@ async def find_original_event(pool, raw: bytes | None) -> ModerationEvent | None
 
 
 async def process_message(pool, producer, message) -> None:
+    raw = dict(message.headers or ()).get("trace_id")
+    with trace(raw.decode(errors="replace") if raw else None):
+        logger.info("Received partition=%s offset=%s", message.partition, message.offset)
+        await process_traced_message(pool, producer, message)
+
+
+async def process_traced_message(pool, producer, message) -> None:
     try:
         event = ModerationEvent.model_validate_json(message.value)
     except ValidationError as exc:
@@ -245,5 +254,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    asyncio.run(main())
+    with json_logs("worker"):
+        asyncio.run(main())

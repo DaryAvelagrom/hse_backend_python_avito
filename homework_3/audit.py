@@ -3,6 +3,7 @@ import logging
 from datetime import datetime, timezone
 
 from settings import LOG_DIR
+from tracing import trace_id
 
 AUDIT_PATH = LOG_DIR / "predictions.jsonl"
 logger = logging.getLogger(__name__)
@@ -10,6 +11,7 @@ logger = logging.getLogger(__name__)
 
 def write_prediction(item_id: int, is_violation: bool, endpoint: str) -> None:
     record = {
+        "trace_id": trace_id.get(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "item_id": item_id,
         "is_violation": is_violation,

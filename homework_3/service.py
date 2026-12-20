@@ -16,12 +16,32 @@ class ModelError(Exception):
     pass
 
 
+class ModelBusy(Exception):
+    pass
+
+
 class ModerationService:
-    def __init__(self, repository, redis=None):
+    def __init__(self, repository, redis=None, slots=None):
         self.repository = repository
         self.redis = redis
+        self.slots = slots
 
     async def predict(self, advertisement: PredictRequest) -> bool:
+        if self.slots is not None:
+            try:
+                async with asyncio.timeout(settings.MODEL_QUEUE_TIMEOUT_S):
+                    await self.slots.acquire()
+            except TimeoutError as exc:
+                metrics.model_rejected.inc()
+                raise ModelBusy from exc
+        try:
+            with metrics.model_in_flight.track_inprogress():
+                return await self._run_model(advertisement)
+        finally:
+            if self.slots is not None:
+                self.slots.release()
+
+    async def _run_model(self, advertisement: PredictRequest) -> bool:
         with metrics.model_time.time():
             try:
                 async with asyncio.timeout(settings.MODEL_TIMEOUT_S):

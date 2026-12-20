@@ -5,6 +5,7 @@ import asyncpg
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
 
+from tracing import trace, json_logs
 from jobs.kafka import running_client
 from settings import DATABASE_URL, KAFKA_BOOTSTRAP_SERVERS
 
@@ -20,7 +21,7 @@ async def publish_batch(connection, producer, limit: int = 100) -> int:
     async with connection.transaction():
         events = await connection.fetch(
             """
-            SELECT event_id, topic, key, payload FROM outbox
+            SELECT event_id, topic, key, payload, trace_id FROM outbox
             WHERE published_at IS NULL
             ORDER BY created_at, event_id
             LIMIT $1 FOR UPDATE SKIP LOCKED
@@ -28,9 +29,12 @@ async def publish_batch(connection, producer, limit: int = 100) -> int:
             limit,
         )
         for event in events:
-            await producer.send_and_wait(
-                event["topic"], key=event["key"].encode(), value=event["payload"].encode()
-            )
+            with trace(event["trace_id"]) as value:
+                await producer.send_and_wait(
+                    event["topic"], key=event["key"].encode(), value=event["payload"].encode(),
+                    headers=[("trace_id", value.encode())],
+                )
+                logger.info("Published event %s", event["event_id"])
         if not events:
             return 0
         await connection.execute(
@@ -86,8 +90,8 @@ async def relay() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
     try:
-        asyncio.run(main())
+        with json_logs("relay"):
+            asyncio.run(main())
     except KeyboardInterrupt:
         pass

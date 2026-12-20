@@ -53,3 +53,7 @@ async def monitor(request, call_next):
             path = getattr(request.scope.get("route"), "path", "unmatched")
             requests.labels(request.method, path, str(status)).inc()
             duration.labels(request.method, path).observe(perf_counter() - start)
+
+
+model_in_flight = Gauge("model_in_flight", "Active synchronous model calls")
+model_rejected = Counter("model_rejected_total", "Requests rejected by the model queue")

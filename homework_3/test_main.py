@@ -317,6 +317,7 @@ async def test_async_predict_creates_task_and_event(client, connection, item):
     task = await connection.fetchrow("SELECT * FROM moderation_results WHERE id = $1", task_id)
     event = await connection.fetchrow("SELECT * FROM outbox")
     assert task["item_id"] == item["id"]
+    assert event["trace_id"] == response.headers["X-Request-ID"]
     assert event["topic"] == MODERATION_TOPIC
     assert event["key"] == str(item["id"])
     assert event["published_at"] is None
@@ -420,7 +421,8 @@ async def test_relay_publishes_only_unpublished_events(connection, queued_task, 
     assert await connection.fetchval("SELECT published_at FROM outbox") is not None
     assert await publish_batch(connection, producer) == 0
     producer.send_and_wait.assert_awaited_once_with(
-        MODERATION_TOPIC, key=message.key, value=message.value
+        MODERATION_TOPIC, key=message.key, value=message.value,
+        headers=[("trace_id", (await connection.fetchval("SELECT trace_id FROM outbox")).encode())],
     )
 
 
@@ -889,3 +891,21 @@ async def test_worker_timeout_is_temporary(monkeypatch, pool, queued_task):
     monkeypatch.setattr(settings, "MODEL_TIMEOUT_S", 0.001)
     with pytest.raises(worker.TemporaryModerationError, match="timed out"):
         await worker.handle_event(pool, event)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_worker_trace(pool, producer, queued_task, monkeypatch):
+    from tracing import trace_id
+
+    _, message = queued_task
+    seen = []
+
+    async def predict(self, ad):
+        seen.append(trace_id.get())
+        return False
+
+    monkeypatch.setattr(worker.ModerationService, "predict", predict)
+    await worker.process_message(pool, producer, replace(message, headers=(("trace_id", b"test-42"),)))
+    assert seen == ["test-42"]
+    assert trace_id.get() is None

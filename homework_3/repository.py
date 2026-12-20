@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from redis.exceptions import RedisError
 
 import metrics
+from tracing import trace_id
 
 from prediction_cache import PredictionCache
 from schemas import ModerationEvent, ModerationResult
@@ -89,8 +90,8 @@ class ModerationRepository:
                 item_id=item_id, created_at=task["created_at"],
             )
             await connection.execute(
-                "INSERT INTO outbox (event_id, topic, key, payload) VALUES ($1, $2, $3, $4)",
-                event.event_id, MODERATION_TOPIC, str(item_id), event.model_dump_json(),
+                "INSERT INTO outbox (event_id, topic, key, payload, trace_id) VALUES ($1, $2, $3, $4, $5)",
+                event.event_id, MODERATION_TOPIC, str(item_id), event.model_dump_json(), trace_id.get() or uuid4().hex,
             )
             return task
 

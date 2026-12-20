@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from functools import partial
 
@@ -14,6 +15,8 @@ from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
 import metrics
+import settings
+from tracing import RequestTrace, json_logs, trace
 from audit import write_prediction
 from prediction_cache import PredictionCache
 from repository import ItemRepository, ModerationRepository
@@ -24,7 +27,7 @@ from schemas import (
     ModerationTask,
     PredictRequest,
 )
-from service import ModelError, ModerationService
+from service import ModelBusy, ModelError, ModerationService
 from settings import DATABASE_URL, REDIS_URL
 
 
@@ -39,7 +42,10 @@ async def lifespan(app: FastAPI):
         app.state.pool = pool
         app.state.prediction_cache = PredictionCache(redis)
         metrics.pool_used.set_function(lambda: pool.get_size() - pool.get_idle_size())
-        yield
+        limit = settings.MODEL_MAX_CONCURRENCY
+        app.state.slots = asyncio.Semaphore(limit) if limit else None
+        with json_logs("api"):
+            yield
 
 
 app = FastAPI(lifespan=lifespan)
@@ -52,10 +58,20 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 
 @app.exception_handler(Exception)
 async def internal_error_handler(request: Request, exc: Exception):
-    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+    with trace(request.state.trace_id) as value:
+        logging.getLogger("api").exception("Unhandled exception", exc_info=exc)
+        return JSONResponse(status_code=500, content={"detail": "Internal server error"},
+                            headers={"X-Request-ID": value})
 
 
 app.middleware("http")(metrics.monitor)
+app.add_middleware(RequestTrace)
+
+
+@app.exception_handler(ModelBusy)
+async def busy(request, exc):
+    return JSONResponse({"detail": "Model overloaded. Retry later"}, status_code=503,
+                        headers={"Retry-After": "1"})
 
 
 @app.get("/metrics", include_in_schema=False)
@@ -114,7 +130,7 @@ async def get_items(request: Request):
 
 async def get_moderation_service(request: Request, items=Depends(get_items)):
     cache = getattr(request.app.state, "prediction_cache", None)
-    return ModerationService(items, cache.client if cache else None)
+    return ModerationService(items, cache.client if cache else None, getattr(request.app.state, "slots", None))
 
 
 def get_moderation_repository(request: Request) -> ModerationRepository:
