@@ -563,3 +563,19 @@ async def test_monitor_skips_overlapping_run(monitor_paths, monkeypatch):
         await monitor.main()
     collect.assert_not_awaited()
     assert not log.exists()
+
+
+@pytest.mark.asyncio
+async def test_worker_marks_known_task_failed_for_invalid_event(connection, pool, queued_task, producer):
+    task_id, message = queued_task
+    payload = json.loads(message.value)
+    payload.pop("task_id")
+    invalid_message = replace(message, value=json.dumps(payload).encode())
+
+    await worker.process_message(pool, producer, invalid_message)
+
+    task = await ModerationRepository(connection).get_result(task_id)
+    assert task["status"] == "failed"
+    assert "task_id" in task["error_message"]
+    producer.send_and_wait.assert_awaited_once()
+    assert json.loads(producer.send_and_wait.call_args.kwargs["value"])["attempts"] == 1

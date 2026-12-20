@@ -4,6 +4,7 @@ import json
 import logging
 import random
 from datetime import datetime, timezone
+from uuid import UUID
 
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
@@ -119,16 +120,41 @@ async def send_to_dlq(producer, message, error: Exception, attempts: int) -> Non
     await producer.send_and_wait(MODERATION_DLQ_TOPIC, key=message.key, value=json.dumps(payload).encode())
 
 
+async def find_original_event(pool, raw: bytes | None) -> ModerationEvent | None:
+    try:
+        event_id = UUID(json.loads(raw)["event_id"])
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+    async with pool.acquire(timeout=5) as connection:
+        payload = await connection.fetchval(
+            "SELECT payload FROM outbox WHERE event_id = $1 AND topic = $2",
+            event_id, MODERATION_TOPIC,
+        )
+    if payload is None:
+        return None
+    try:
+        return ModerationEvent.model_validate_json(payload)
+    except ValidationError:
+        return None
+
+
 async def process_message(pool, producer, message) -> None:
     try:
         event = ModerationEvent.model_validate_json(message.value)
     except ValidationError as exc:
-        await send_to_dlq(producer, message, PermanentModerationError(str(exc)), 1)
-        return
+        error = PermanentModerationError(str(exc))
+        # Recover task identifiers from the original outbox row when possible.
+        event = await find_original_event(pool, message.value)
+        if event is None:
+            await send_to_dlq(producer, message, error, 1)
+            return
+        failure = error, 1
+    else:
+        failure = await handle_with_retry(pool, event)
+        if failure is None:
+            return
 
-    failure = await handle_with_retry(pool, event)
-    if failure is None:
-        return
     error, attempts = failure
     async with pool.acquire(timeout=5) as connection, connection.transaction():
         if not await claim_event(connection, event.event_id):
