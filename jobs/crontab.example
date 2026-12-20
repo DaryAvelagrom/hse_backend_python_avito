@@ -1,0 +1,4 @@
+# Замените /opt/hse_backend_python_avito на абсолютный путь к репозиторию.
+# Перед установкой записи создайте каталог logs.
+*/5 * * * * cd /opt/hse_backend_python_avito && /opt/hse_backend_python_avito/.venv/bin/python -m jobs.moderation_monitor >> /opt/hse_backend_python_avito/logs/moderation_monitor.cron.log 2>&1
+15 3 * * * cd /opt/hse_backend_python_avito && /opt/hse_backend_python_avito/.venv/bin/python -m jobs.outbox_cleanup >> /opt/hse_backend_python_avito/logs/outbox_cleanup.log 2>&1

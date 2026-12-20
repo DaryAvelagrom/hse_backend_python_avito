@@ -7,4 +7,4 @@ htmlcov/
 .DS_Store
 
 logs/
-homework_3/load/items.json
+load/items.json
